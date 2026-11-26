@@ -23,6 +23,9 @@
     "to": 6
   },
   "photos": {
-    "rotation": "Never"
+    "rotation": "Never",
+    "position": "Center",
+    "zoom": 100,
+    "brightness": "Normal"
   }
 }

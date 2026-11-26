@@ -9,7 +9,7 @@ import androidx.compose.ui.layout.boundsInRoot
 class Targets {
     private val tiles = HashMap<String, FocusRequester>()
     private val minis = HashMap<String, FocusRequester>()
-    val top = List(2) { FocusRequester() } // Customize, Settings
+    val top = List(4) { FocusRequester() } // Edit tray, Main photo, Customize, Fire TV Settings
     /**
      * Tile and mini layout coordinates, for anchoring the app menu. Keys "s:pkg" and "a:pkg".
      * Only the coordinates are kept as things move (the drawer slide re-places every mini on every

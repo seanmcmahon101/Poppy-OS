@@ -31,6 +31,9 @@ class SettingsTest {
     @Test fun theRepoConfigIsValidAndRoundTrips() {
         val s = Settings.parse(JSONObject(repoConfig().readText()))
         assertTrue(s.shelf!!.isNotEmpty())
+        assertEquals(PhotoPosition.Center, s.photoPosition)
+        assertEquals(100, s.photoZoom)
+        assertEquals(PhotoBrightness.Normal, s.photoBrightness)
         // What `homectl pull` writes is the same settings again, comment and all.
         val pulled = s.toJson(Settings.COMMENT)
         assertEquals(s, Settings.parse(pulled))
@@ -40,7 +43,8 @@ class SettingsTest {
     @Test fun pulledJsonHasConfigJsonsOrderAndNoEscapedSlashes() {
         val s = Settings(
             shelf = listOf("com.netflix.ninja"), hidden = setOf("z.z", "a.a"), labels = mapOf("b.b" to "B", "a.a" to "A"),
-            seconds = true, date = false, night = NightMode.Auto, nightFrom = 20, nightTo = 6, rotation = Rotation.Never,
+            seconds = true, date = false, night = NightMode.Auto, nightFrom = 20, nightTo = 6,
+            rotation = Rotation.Never, photoPosition = PhotoPosition.Center, photoZoom = 100, photoBrightness = PhotoBrightness.Normal,
         )
         val j = s.toJson(Settings.COMMENT)
         assertEquals(listOf("\$comment", "shelf", "hidden", "labels", "clock", "night", "photos"), j.keys().asSequence().toList())
@@ -56,19 +60,27 @@ class SettingsTest {
     }
 
     @Test fun valuesAreReadForgivinglyWhereItIsSafe() {
-        val s = parse("""{"${'$'}comment": "x", "shelf": [" com.a.b ", "com.a.b", "com.c.d"], "night": {"mode": "always", "from": 21.0}, "photos": {"rotation": "hourly"}}""")
+        val s = parse(
+            """{"${'$'}comment": "x", "shelf": [" com.a.b ", "com.a.b", "com.c.d"],
+                "night": {"mode": "always", "from": 21.0},
+                "photos": {"rotation": "hourly", "position": "top", "zoom": 115.0, "brightness": "bright"}}"""
+        )
         assertEquals(listOf("com.a.b", "com.c.d"), s.shelf)
         assertEquals(NightMode.Always, s.night)
         assertEquals(21, s.nightFrom)
         assertEquals(Rotation.Hourly, s.rotation)
+        assertEquals(PhotoPosition.Top, s.photoPosition)
+        assertEquals(115, s.photoZoom)
+        assertEquals(PhotoBrightness.Bright, s.photoBrightness)
     }
 
     @Test fun everyProblemIsReportedAtOnce() {
         val m = problems(
             """{"shelf": ["netflix", 3], "clock": {"second": true, "date": "yes"}, "night": {"from": 25, "mode": "Dusk"},
+               "photos": {"position": "Left", "zoom": 125, "brightness": "Neon"},
                "labels": {"com.a.b": ""}, "colour": "red"}"""
         )
-        assertTrue(m, m.startsWith("8 problems:"))
+        assertTrue(m, m.startsWith("11 problems:"))
         listOf(
             "shelf[0]: 'netflix' isn't a package name",
             "shelf[1]: must be a package name in quotes",
@@ -76,20 +88,24 @@ class SettingsTest {
             "clock.date: must be true or false, got 'yes'",
             "night.from: must be an hour 0-23, got 25",
             "night.mode: 'Dusk' isn't one of Auto, Always, Off",
+            "photos.position: 'Left' isn't one of Top, Center, Bottom",
+            "photos.zoom: must be one of 100, 115, 130, 150, got 125",
+            "photos.brightness: 'Neon' isn't one of Bright, Normal, Dim",
             "labels.com.a.b: is empty",
             "colour: unknown setting",
         ).forEach { assertTrue("missing '$it' in:\n$m", m.contains(it)) }
     }
 
     @Test fun oneProblemReadsAsOneLine() {
-        assertEquals("photos: must be an object with rotation", problems("""{"photos": "Daily"}"""))
+        assertEquals("photos: must be an object with rotation, position, zoom, brightness", problems("""{"photos": "Daily"}"""))
         assertEquals("night.to: must be an hour 0-23, got 6.5", problems("""{"night": {"to": 6.5}}"""))
     }
 
     private val tv = Settings(
         shelf = listOf("com.netflix.ninja", "com.amazon.firebat"), hidden = setOf("com.esaba.downloader"),
         labels = mapOf("com.bskyb.nowtv.beta" to "NOW"), seconds = true, date = false,
-        night = NightMode.Auto, nightFrom = 20, nightTo = 6, rotation = Rotation.Never,
+        night = NightMode.Auto, nightFrom = 20, nightTo = 6,
+        rotation = Rotation.Never, photoPosition = PhotoPosition.Center, photoZoom = 100, photoBrightness = PhotoBrightness.Normal,
     )
 
     @Test fun inSyncWhenTheFileMatches() {
@@ -101,6 +117,7 @@ class SettingsTest {
         val want = tv.copy(
             shelf = listOf("com.amazon.firebat", "com.netflix.ninja"), hidden = setOf("com.spocky.projengmenu"),
             labels = mapOf("com.bskyb.nowtv.beta" to "NOW TV", "com.stremio.one" to "Stremio"), seconds = false,
+            photoPosition = PhotoPosition.Top, photoZoom = 130, photoBrightness = PhotoBrightness.Dim,
         )
         assertEquals(
             listOf(
@@ -109,6 +126,9 @@ class SettingsTest {
                 "labels.com.bskyb.nowtv.beta: TV \"NOW\" · file \"NOW TV\"",
                 "labels.com.stremio.one: TV (none) · file \"Stremio\"",
                 "clock.seconds: TV true · file false",
+                "photos.position: TV Center · file Top",
+                "photos.zoom: TV 100 · file 130",
+                "photos.brightness: TV Normal · file Dim",
             ),
             tv.diff(want),
         )
@@ -158,6 +178,29 @@ class ImagesCoverTest {
         for ((w, h) in listOf(320 to 180, 7 to 3, 4032 to 3024, 1080 to 1920, 641 to 359)) {
             val (sw, sh, x, y) = Images.cover(w, h, 344, 194)
             assertTrue("$w x $h -> $sw x $sh", sw >= 344 && sh >= 194 && x + 344 <= sw && y + 194 <= sh)
+        }
+    }
+
+    @Test fun wallCropHonoursPositionAndZoom() {
+        // 16:9 image at 100% is untouched.
+        assertEquals(listOf(0, 0, 1920, 1080), Images.wallCrop(1920, 1080, 0.5f, 100).toList())
+        // 4:3 phone photo: Top starts at y=0, Bottom aligns to the bottom edge.
+        val (_, topY, cwTop, chTop) = Images.wallCrop(1600, 1200, 0f, 100)
+        val (_, midY, _, _) = Images.wallCrop(1600, 1200, 0.5f, 100)
+        val (_, botY, _, chBot) = Images.wallCrop(1600, 1200, 1f, 100)
+        assertEquals(1600, cwTop)
+        assertEquals(900, chTop)
+        assertEquals(0, topY)
+        assertEquals(150, midY)
+        assertEquals(1200 - chBot, botY)
+        // Zooming into a 16:9 image shrinks the crop window and stays in bounds for every alignment.
+        for (zoom in WallStyle.ZOOM_OPTIONS) {
+            for (pos in PhotoPosition.entries) {
+                for ((w, h) in listOf(1920 to 1080, 4032 to 3024, 1080 to 1920, 2560 to 1080)) {
+                    val (l, t, cw, ch) = Images.wallCrop(w, h, pos.alignY, zoom)
+                    assertTrue("$w x $h z=$zoom $pos", l >= 0 && t >= 0 && cw > 0 && ch > 0 && l + cw <= w && t + ch <= h)
+                }
+            }
         }
     }
 }

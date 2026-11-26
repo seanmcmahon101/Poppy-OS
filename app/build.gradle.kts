@@ -21,8 +21,8 @@ android {
         applicationId = "com.sean.foyer" // Sean's fork; code keeps upstream's dev.rohan.foyer package so merges stay clean
         minSdk = 30 // Fire OS 8 = Android 11
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1-sean"
+        versionCode = 3
+        versionName = "1.2-sean"
         ndk { abiFilters += "armeabi-v7a" } // both of Sean's sticks run a 32-bit userspace
         buildConfigField("boolean", "IS_DEV", "false")
         resValue("string", "app_name", "Foyer")

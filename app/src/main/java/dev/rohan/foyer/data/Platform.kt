@@ -117,20 +117,31 @@ class AndroidPlatform(private val context: Context) : Platform {
      * Without Home on Fire the same two steps just land on the grid.
      */
     override fun openSettings(): Boolean {
+        val flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION
         for (action in SETTINGS_ACTIONS) {
             val ri = pm.resolveActivity(Intent(action), PackageManager.MATCH_DEFAULT_ONLY) ?: continue
             val pkg = ri.activityInfo.packageName
-            if (pkg == "com.amazon.tv.launcher" || pkg == "android") continue // trampoline or chooser
-            val intent = Intent(action).setClassName(pkg, ri.activityInfo.name)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            if (pkg == AMAZON_LAUNCHER || pkg == "android") continue // trampoline or chooser
+            val intent = Intent(action).setClassName(pkg, ri.activityInfo.name).addFlags(flags)
             if (start(intent)) {
-                // The hop needs the background-launch exemption; without it the user stays on
-                // this Settings screen, which still reaches Network, Storage, About and so on.
-                if (Settings.canDrawOverlays(context)) SettingsHandoff.armedAt = android.os.SystemClock.uptimeMillis()
+                armSettingsHandoff()
                 return true
             }
         }
-        return start(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        // Fallback when implicit resolution doesn't match a direct Fire TV Settings screen.
+        for ((pkg, cls) in DIRECT_SETTINGS_ACTIVITIES) {
+            if (start(Intent().setClassName(pkg, cls).addFlags(flags))) {
+                armSettingsHandoff()
+                return true
+            }
+        }
+        return openSettingsGrid()
+    }
+
+    private fun armSettingsHandoff() {
+        // The hop needs the background-launch exemption; without it the user stays on
+        // this Settings screen, which still reaches Network, Storage, About and so on.
+        if (Settings.canDrawOverlays(context)) SettingsHandoff.armedAt = android.os.SystemClock.uptimeMillis()
     }
 
     /**
@@ -163,6 +174,13 @@ class AndroidPlatform(private val context: Context) : Platform {
             Settings.ACTION_APPLICATION_SETTINGS,
             Settings.ACTION_DISPLAY_SETTINGS,
             Settings.ACTION_DATE_SETTINGS,
+        )
+        /** Known Fire OS 8 settings screens, tried directly if implicit actions don't resolve. */
+        private val DIRECT_SETTINGS_ACTIVITIES = listOf(
+            "com.amazon.tv.settings.v2" to "com.amazon.tv.settings.v2.tv.device.DeviceActivity",
+            "com.amazon.tv.settings.v2" to "com.amazon.tv.settings.v2.tv.network.NetworkActivity",
+            "com.amazon.tv.settings.v2" to "com.amazon.tv.settings.v2.tv.applications.ApplicationsActivity",
+            "com.amazon.tv.settings.v2" to "com.amazon.tv.settings.v2.tv.display_sounds.DisplayAndSoundsActivity",
         )
         private val artIds = java.util.concurrent.ConcurrentHashMap<String, Int>()
 

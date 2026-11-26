@@ -15,14 +15,18 @@ import androidx.compose.ui.graphics.asImageBitmap
 import dev.rohan.foyer.data.App
 import dev.rohan.foyer.data.AppRules
 import dev.rohan.foyer.data.Art
+import dev.rohan.foyer.data.DeviceImage
 import dev.rohan.foyer.data.Images
 import dev.rohan.foyer.data.Layout
 import dev.rohan.foyer.data.LayoutStore
 import dev.rohan.foyer.data.NightMode
 import dev.rohan.foyer.data.Photo
+import dev.rohan.foyer.data.PhotoBrightness
+import dev.rohan.foyer.data.PhotoPosition
 import dev.rohan.foyer.data.PhotoRepository
 import dev.rohan.foyer.data.Platform
 import dev.rohan.foyer.data.Rotation
+import dev.rohan.foyer.data.WallStyle
 import dev.rohan.foyer.ui.frostedCopy
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -42,12 +46,20 @@ import java.util.Calendar
 sealed interface Overlay {
     data object None : Overlay
     data object AllApps : Overlay
+    data object EditTray : Overlay
+    data object Photo : Overlay
     data object Customize : Overlay
     data class Menu(val pkg: String, val fromShelf: Boolean) : Overlay
 }
 
 /** The photo on screen. [full] is null right after a trim; the frosted copy stands in until it decodes. */
-class Wall(val photo: Photo, val full: ImageBitmap?, val frost: ImageBitmap, val fadeMs: Int)
+class Wall(
+    val photo: Photo,
+    val full: ImageBitmap?,
+    val frost: ImageBitmap,
+    val fadeMs: Int,
+    val style: WallStyle = WallStyle(),
+)
 
 /**
  * All of Foyer's state and behaviour, independent of the UI. Plain snapshot state, owned by
@@ -81,6 +93,10 @@ class FoyerModel(
     val allApps: List<App> by derivedStateOf {
         AppRules.allAppsOrder(installed.filter { it.pkg !in layout.hidden }, layout.shelf)
     }
+    /** Visible apps in alphabetical order, for easy scanning inside Edit Tray. */
+    val pickerApps: List<App> by derivedStateOf {
+        AppRules.alphabetical(installed.filter { it.pkg !in layout.hidden })
+    }
     val hiddenApps: List<App> by derivedStateOf { AppRules.alphabetical(installed.filter { it.pkg in layout.hidden }) }
 
     val art = mutableStateMapOf<String, Art>()
@@ -94,11 +110,15 @@ class FoyerModel(
     // ---- UI state ---------------------------------------------------------------------------
     var overlay by mutableStateOf<Overlay>(Overlay.None)
         private set
+    /** Package currently being reordered directly on the home shelf. */
     var moving by mutableStateOf<String?>(null)
+        private set
+    /** Package currently being reordered inside the Edit Tray sheet. */
+    var trayMoving by mutableStateOf<String?>(null)
         private set
     /** Focused shelf index (also the one focus returns to). */
     var shelfIndex by mutableIntStateOf(0)
-    /** Last-focused top-bar button: 0 Customize, 1 Settings. */
+    /** Last-focused top-bar button: 0 Edit tray, 1 Main photo, 2 Customize, 3 Fire TV Settings. */
     var topIndex by mutableIntStateOf(0)
     /** Focus zone on the home layer: true while a top-bar button has focus. */
     var inTopBar by mutableStateOf(false)
@@ -142,16 +162,30 @@ class FoyerModel(
         private set
     var rotation by mutableStateOf(store.rotation)
         private set
+    var wallStyle by mutableStateOf(store.wallStyle)
+        private set
     var wall by mutableStateOf<Wall?>(null)
         private set
-    /** Customize thumbnails, decoded while the sheet is open. */
+    /** Photo thumbnails, decoded while the Photo sheet is open. */
     val thumbs = mutableStateMapOf<String, ImageBitmap>()
-    /** The photo being previewed in Customize, if any. */
+    /** The photo being previewed in the Photo sheet, if any. */
     var previewId by mutableStateOf<String?>(null)
         private set
+    /** True while picking an image from Fire TV storage (Downloads / Pictures / DCIM). */
+    var browsingDevicePhotos by mutableStateOf(false)
+        private set
+    var devicePhotosLoading by mutableStateOf(false)
+        private set
+    var devicePhotos by mutableStateOf<List<DeviceImage>>(emptyList())
+        private set
+    val deviceThumbs = mutableStateMapOf<String, ImageBitmap>()
     private var currentId: String = store.currentPhoto ?: photoRepo.builtins.first().id
+    /** Observable id of the active main photo, so the Photo sheet's "Main" badge updates live. */
+    var activePhotoId by mutableStateOf(currentId)
+        private set
     private var wallJob: Job? = null
     private var previewJob: Job? = null
+    private var devicePhotosJob: Job? = null
     /** The last few frosted copies; the least recently shown goes first. */
     private val frostCache = object : LinkedHashMap<String, ImageBitmap>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?) = size > FROST_CACHE
@@ -162,7 +196,7 @@ class FoyerModel(
 
     /** Called once. Shows whatever is cached immediately, then refreshes. */
     fun start() {
-        // Pushed photos are known only after a scan; built-ins can show right away.
+        // Pushed/imported photos are known only after a scan; built-ins can show right away.
         if (photo(currentId) != null) showPhoto(currentId, fadeMs = FADE_PHOTO)
         loadArt(shelf + allApps)
         refreshApps()
@@ -178,6 +212,13 @@ class FoyerModel(
         if (stored != null) { layout = stored; layoutStored = true }
         else { layout = Layout(emptyList(), AppRules.defaultHidden); layoutStored = false } // reset: refreshApps re-seeds
         rotation = store.rotation
+        val nextStyle = store.wallStyle
+        val styleChanged = nextStyle != wallStyle
+        wallStyle = nextStyle
+        store.currentPhoto?.let {
+            currentId = it
+            activePhotoId = it
+        }
         night = store.night
         nightFrom = store.nightFrom
         nightTo = store.nightTo
@@ -187,27 +228,20 @@ class FoyerModel(
         now = clock()
         shelfIndex = shelfIndex.coerceIn(0, (shelf.size - 1).coerceAtLeast(0))
         refreshApps(force = true)
-        refreshPhotos()
+        refreshPhotos(forceShow = styleChanged)
         focusEpoch++
     }
 
     /** `homectl photo next`: the next switched-on photo, now. */
     fun nextPhoto() {
         val next = nextOn(currentId)
-        currentId = next
-        store.currentPhoto = next
-        store.photoSince = clock()
-        showPhoto(next, FADE_PHOTO)
+        setActivePhoto(next, FADE_PHOTO)
     }
 
-    /** `homectl photo <name>`: a photo by id or caption. False if none matches. */
+    /** `homectl photo <name>`: a photo by id, file name, or caption. False if none matches. */
     fun showPhotoNamed(q: String): Boolean {
-        val p = photos.firstOrNull { it.id.equals(q, true) || it.id.removePrefix("u:").substringBeforeLast('.').equals(q, true) || it.caption.equals(q, true) }
-            ?: return false
-        currentId = p.id
-        store.currentPhoto = p.id
-        store.photoSince = clock()
-        showPhoto(p.id, FADE_PHOTO)
+        val p = matchPhoto(photos, q) ?: return false
+        setActivePhoto(p.id, FADE_PHOTO)
         return true
     }
 
@@ -219,7 +253,9 @@ class FoyerModel(
         when (where) {
             "home" -> closeEverything()
             "apps" -> { closeEverything(); openAllApps() }
-            "customize" -> { closeEverything(); openCustomize() }
+            "tray" -> { closeEverything(); topIndex = 0; inTopBar = true; openEditTray() }
+            "photo" -> { closeEverything(); topIndex = 1; inTopBar = true; openPhoto() }
+            "customize" -> { closeEverything(); topIndex = 2; inTopBar = true; openCustomize() }
             "settings" -> openSettings()
             else -> return false
         }
@@ -233,10 +269,11 @@ class FoyerModel(
         val w = wall
         if (w != null && w.full == null) {
             wallJob?.cancel()
+            val style = wallStyle
             wallJob = scope.launch {
                 val p = w.photo
-                val bmp = withContext(io) { photoRepo.full(p) }?.asImageBitmap() ?: return@launch
-                if (wall?.photo?.id == p.id) publish(Wall(p, bmp, w.frost, FADE_SHARPEN)) else bmp.asAndroidBitmap().recycle()
+                val bmp = withContext(io) { photoRepo.full(p, style) }?.asImageBitmap() ?: return@launch
+                if (wall?.photo?.id == p.id) publish(Wall(p, bmp, w.frost, FADE_SHARPEN, style)) else bmp.asAndroidBitmap().recycle()
             }
         }
         restoreShelfArt()
@@ -256,16 +293,22 @@ class FoyerModel(
     fun releaseImages() {
         wallJob?.cancel()
         previewJob?.cancel()
-        wall?.let { publish(Wall(it.photo, null, it.frost, 0)) }
+        devicePhotosJob?.cancel()
+        wall?.let { publish(Wall(it.photo, null, it.frost, 0, it.style)) }
         // Art and thumbnails: nothing is drawn while hidden, so free them once this frame is done.
         val oldArt = art.values.toList()
-        val oldThumbs = thumbs.values.toList()
+        val oldThumbs = thumbs.values.toList() + deviceThumbs.values.toList()
         art.clear()
         thumbs.clear()
+        deviceThumbs.clear()
         scope.launch {
             delay(RETIRE_AFTER_MS)
             oldArt.forEach { a -> if (art.values.none { it === a }) a.recycle() }
-            oldThumbs.forEach { t -> if (thumbs.values.none { it === t }) runCatching { t.asAndroidBitmap().recycle() } }
+            oldThumbs.forEach { t ->
+                if (thumbs.values.none { it === t } && deviceThumbs.values.none { it === t }) {
+                    runCatching { t.asAndroidBitmap().recycle() }
+                }
+            }
         }
     }
 
@@ -408,7 +451,7 @@ class FoyerModel(
         if (!platform.launch(app.pkg)) showToast("Couldn't open ${app.label}")
     }
 
-    // ---- rearranging ------------------------------------------------------------------------
+    // ---- rearranging & tray editor ----------------------------------------------------------
 
     fun openMenu(app: App, fromShelf: Boolean) {
         if (moving != null) return
@@ -419,6 +462,7 @@ class FoyerModel(
         if (menu.fromShelf) add(MenuItem.Move)
         add(if (shelf.any { it.pkg == menu.pkg }) MenuItem.Remove else MenuItem.Add)
         add(MenuItem.Hide)
+        add(MenuItem.EditTray)
     }
 
     fun menuAction(menu: Overlay.Menu, item: MenuItem) {
@@ -431,6 +475,10 @@ class FoyerModel(
             MenuItem.Add -> applyLayout(layout.addToShelf(menu.pkg))
             MenuItem.Remove -> applyLayout(layout.removeFromShelf(menu.pkg))
             MenuItem.Hide -> applyLayout(layout.hide(menu.pkg))
+            MenuItem.EditTray -> {
+                openEditTray()
+                return
+            }
         }
         overlay = if (menu.fromShelf) Overlay.None else Overlay.AllApps
         shelfIndex = shelfIndex.coerceIn(0, (shelf.size - 1).coerceAtLeast(0))
@@ -442,7 +490,7 @@ class FoyerModel(
         overlay = if (m.fromShelf) Overlay.None else Overlay.AllApps
     }
 
-    /** Move mode: Left/Right swaps with the neighbour. Returns the new shelf index. */
+    /** Move mode on the home shelf: Left/Right swaps with the neighbour. */
     fun moveBy(delta: Int) {
         val pkg = moving ?: return
         val next = layout.move(pkg, delta, installedPkgs)
@@ -453,6 +501,45 @@ class FoyerModel(
     fun endMove() {
         moving = null
         focusEpoch++
+    }
+
+    /** Edit Tray: toggles [pkg] on or off the home tray with one OK press. */
+    fun toggleTray(pkg: String) {
+        val onTray = shelf.any { it.pkg == pkg }
+        val next = if (onTray) layout.removeFromShelf(pkg) else layout.addToShelf(pkg)
+        if (trayMoving == pkg && onTray) trayMoving = null
+        applyLayout(next)
+        shelfIndex = shelfIndex.coerceIn(0, (shelf.size - 1).coerceAtLeast(0))
+    }
+
+    /** Edit Tray: starts or stops reordering [pkg] along the tray row. */
+    fun toggleTrayMove(pkg: String) {
+        trayMoving = if (trayMoving == pkg) null else pkg
+    }
+
+    fun endTrayMove() {
+        trayMoving = null
+    }
+
+    /** Edit Tray: swaps [pkg] left (-1) or right (+1) along the tray. */
+    fun moveTrayBy(pkg: String, delta: Int) {
+        val next = layout.move(pkg, delta, installedPkgs)
+        if (next != layout) applyLayout(next)
+        shelfIndex = shelf.indexOfFirst { it.pkg == pkg }.coerceIn(0, (shelf.size - 1).coerceAtLeast(0))
+    }
+
+    /** Edit Tray: removes [pkg] from the tray (keeps it in All apps). */
+    fun removeFromTray(pkg: String) {
+        if (trayMoving == pkg) trayMoving = null
+        applyLayout(layout.removeFromShelf(pkg))
+        shelfIndex = shelfIndex.coerceIn(0, (shelf.size - 1).coerceAtLeast(0))
+    }
+
+    /** Edit Tray: hides [pkg] from All apps and the tray. */
+    fun hideApp(pkg: String) {
+        if (trayMoving == pkg) trayMoving = null
+        applyLayout(layout.hide(pkg))
+        shelfIndex = shelfIndex.coerceIn(0, (shelf.size - 1).coerceAtLeast(0))
     }
 
     fun unhide(app: App) {
@@ -471,26 +558,63 @@ class FoyerModel(
 
     fun openAllApps() { if (moving == null) overlay = Overlay.AllApps }
 
-    fun openCustomize() {
+    fun openEditTray() {
+        if (moving != null) return
+        trayMoving = null
+        loadArt(shelf + pickerApps + hiddenApps)
+        overlay = Overlay.EditTray
+    }
+
+    fun openPhoto() {
         if (moving != null) return
         refreshPhotos()
         loadThumbs()
-        loadArt(hiddenApps)
         previewId = null
+        browsingDevicePhotos = false
+        overlay = Overlay.Photo
+    }
+
+    fun openCustomize() {
+        if (moving != null) return
+        loadArt(hiddenApps)
         overlay = Overlay.Customize
     }
 
     fun openSettings() {
-        if (!platform.openSettings()) showToast("Couldn't open Settings")
+        if (!platform.openSettings()) showToast("Couldn't open Fire TV Settings")
     }
 
-    /** Back from any overlay: returns to the home layer, focus where it was. */
+    /** Back from any overlay: returns to the home layer (or steps out of an inner mode). */
     fun closeOverlay() {
         when (overlay) {
             is Overlay.Menu -> closeMenu()
-            Overlay.Customize -> { commitPreview(); dropThumbs(); overlay = Overlay.None; focusEpoch++ }
+            Overlay.EditTray -> {
+                if (trayMoving != null) {
+                    trayMoving = null
+                } else {
+                    overlay = Overlay.None
+                    focusEpoch++
+                }
+            }
+            Overlay.Photo -> {
+                if (browsingDevicePhotos) {
+                    closeDevicePhotoBrowser()
+                } else {
+                    commitPreview()
+                    dropThumbs()
+                    overlay = Overlay.None
+                    focusEpoch++
+                }
+            }
+            Overlay.Customize -> {
+                overlay = Overlay.None
+                focusEpoch++
+            }
             Overlay.None -> Unit
-            else -> { overlay = Overlay.None; focusEpoch++ }
+            Overlay.AllApps -> {
+                overlay = Overlay.None
+                focusEpoch++
+            }
         }
     }
 
@@ -504,7 +628,8 @@ class FoyerModel(
     }
 
     private fun closeEverything() {
-        if (overlay == Overlay.Customize) { commitPreview(); dropThumbs() }
+        if (overlay == Overlay.Photo) { commitPreview(); dropThumbs(); browsingDevicePhotos = false }
+        trayMoving = null
         overlay = Overlay.None
         if (moving != null) moving = null
         inTopBar = false
@@ -518,13 +643,12 @@ class FoyerModel(
     }
 
     // =========================================================================================
-    // Photos
+    // Photos & clock/night preferences
 
-    private fun refreshPhotos() {
+    private fun refreshPhotos(forceShow: Boolean = false) {
         scope.launch {
             val own = withContext(io) { runCatching { photoRepo.scanOwn() }.getOrDefault(emptyList()) }
-            // Sean's fork: the built-in photo (his cat) always stays; pushed photos join it. With
-            // rotation Never (the default) the wall only changes via Customize or `homectl photo`.
+            // Sean's fork: the built-in photo (his cat) always stays; pushed and imported photos join it.
             val all: List<Photo> = photoRepo.builtins + own
             // New own photos start switched on.
             val seen = store.photosSeen()
@@ -540,13 +664,17 @@ class FoyerModel(
             if (on.isEmpty()) on += all.first().id
             if (on != photosOn) { photosOn = on; store.savePhotosOn(on) }
             if (all != photos) photos = all
-            if (overlay == Overlay.Customize) loadThumbs()
+            if (overlay == Overlay.Photo) loadThumbs()
             if (currentId !in ids) {
                 currentId = nextOn(currentId)
+                activePhotoId = currentId
                 store.currentPhoto = currentId
             }
-            if (wall?.photo?.id != currentId && overlay != Overlay.Customize && wallJob?.isActive != true) {
-                showPhoto(currentId, FADE_PHOTO)
+            val needShow = forceShow ||
+                (wall?.photo?.id != currentId && overlay != Overlay.Photo && wallJob?.isActive != true) ||
+                (wall?.style != wallStyle && wallJob?.isActive != true)
+            if (needShow) {
+                showPhoto(currentId, if (forceShow) FADE_ADJUST else FADE_PHOTO)
             }
         }
     }
@@ -556,17 +684,18 @@ class FoyerModel(
     /** Decodes [id] (small copy first for the glass, then full) and publishes it as the wall. */
     private fun showPhoto(id: String, fadeMs: Int, onPreview: Boolean = false) {
         val p = photo(id) ?: photos.first()
+        val style = wallStyle
         val job = scope.launch {
             // The full photo and the frosted copy decode side by side: on a cold start, that's the
             // wait before the first photo. A full decode that's no longer wanted is freed at once
             // (8 MB of graphics memory) instead of waiting for the garbage collector.
-            val full = async(io) { photoRepo.full(p).let { b -> if (isActive) b else { b?.recycle(); null } } }
+            val full = async(io) { photoRepo.full(p, style).let { b -> if (isActive) b else { b?.recycle(); null } } }
             val frost = frostCache[p.id] ?: withContext(io) {
                 photoRepo.small(p)?.let { small -> frostedCopy(small).also { small.recycle() }.asImageBitmap() }
             }?.also { remember(p.id, it) }
             val bmp = full.await()
             if (frost == null) { bmp?.recycle(); return@launch }
-            publish(Wall(p, bmp?.asImageBitmap(), frost, fadeMs))
+            publish(Wall(p, bmp?.asImageBitmap(), frost, fadeMs, style))
         }
         if (onPreview) { previewJob?.cancel(); previewJob = job } else { wallJob?.cancel(); wallJob = job }
     }
@@ -607,7 +736,7 @@ class FoyerModel(
 
     private fun rotateIfDue(visible: Boolean) {
         val r = rotation
-        if (r == Rotation.Never || overlay == Overlay.Customize) return
+        if (r == Rotation.Never || overlay == Overlay.Photo) return
         val since = store.photoSince
         val t = clock()
         if (since == 0L) { store.photoSince = t; return }
@@ -616,6 +745,7 @@ class FoyerModel(
         store.photoSince = t
         if (next == currentId) return
         currentId = next
+        activePhotoId = next
         store.currentPhoto = next
         showPhoto(next, if (visible) FADE_PHOTO else 0)
     }
@@ -632,12 +762,14 @@ class FoyerModel(
     }
 
     private fun dropThumbs() {
-        val old = thumbs.values.toList()
+        devicePhotosJob?.cancel()
+        val old = thumbs.values.toList() + deviceThumbs.values.toList()
         thumbs.clear()
+        deviceThumbs.clear()
         scope.launch { delay(RETIRE_AFTER_MS); old.forEach { runCatching { it.asAndroidBitmap().recycle() } } }
     }
 
-    /** Customize: focus landed on a thumbnail. Previews it after a short debounce. */
+    /** Main Photo sheet: focus landed on a thumbnail. Previews it live after a short debounce. */
     fun preview(id: String) {
         if (previewId == id || (previewId == null && id == wall?.photo?.id)) { previewId = id; previewJob?.cancel(); return }
         previewId = id
@@ -648,20 +780,131 @@ class FoyerModel(
         }
     }
 
+    /** Main Photo sheet: pressing OK immediately makes [id] the main wallpaper. */
+    fun selectMainPhoto(id: String) {
+        if (photo(id) == null) return
+        if (id !in photosOn) {
+            photosOn = photosOn + id
+            store.savePhotosOn(photosOn)
+        }
+        previewJob?.cancel()
+        previewId = id
+        setActivePhoto(id, FADE_PREVIEW)
+    }
+
+    private fun setActivePhoto(id: String, fadeMs: Int) {
+        currentId = id
+        activePhotoId = id
+        store.currentPhoto = id
+        store.photoSince = clock()
+        if (wall?.photo?.id != id || wall?.style != wallStyle) {
+            showPhoto(id, fadeMs)
+        }
+    }
+
+    /** Toggles whether [id] is included when photo rotation is enabled. Never leaves zero photos on. */
     fun togglePhoto(id: String) {
         val on = photosOn
         photosOn = if (id in on) { if (on.size == 1) return; on - id } else on + id
         store.savePhotosOn(photosOn)
     }
 
+    fun changePhotoPosition(pos: PhotoPosition) {
+        if (wallStyle.position == pos) return
+        wallStyle = wallStyle.copy(position = pos)
+        store.photoPosition = pos
+        showPhoto(previewId ?: currentId, FADE_ADJUST)
+    }
+
+    fun changePhotoZoom(zoom: Int) {
+        if (zoom !in WallStyle.ZOOM_OPTIONS || wallStyle.zoom == zoom) return
+        wallStyle = wallStyle.copy(zoom = zoom)
+        store.photoZoom = zoom
+        showPhoto(previewId ?: currentId, FADE_ADJUST)
+    }
+
+    fun changePhotoBrightness(brightness: PhotoBrightness) {
+        if (wallStyle.brightness == brightness) return
+        wallStyle = wallStyle.copy(brightness = brightness)
+        store.photoBrightness = brightness
+        showPhoto(previewId ?: currentId, FADE_ADJUST)
+    }
+
+    fun openDevicePhotoBrowser() {
+        browsingDevicePhotos = true
+        devicePhotosLoading = true
+        devicePhotosJob?.cancel()
+        devicePhotosJob = scope.launch {
+            val found = withContext(io) { runCatching { photoRepo.scanDeviceImages() }.getOrDefault(emptyList()) }
+            devicePhotos = found
+            devicePhotosLoading = false
+            for (img in found) {
+                if (img.path in deviceThumbs) continue
+                val b = withContext(io) { photoRepo.deviceThumb(img.path) } ?: continue
+                deviceThumbs[img.path] = b.asImageBitmap()
+            }
+        }
+    }
+
+    fun closeDevicePhotoBrowser() {
+        devicePhotosJob?.cancel()
+        browsingDevicePhotos = false
+    }
+
+    fun importAndSelectPhoto(img: DeviceImage) {
+        scope.launch {
+            val imported = withContext(io) { photoRepo.importPhoto(img.path) }
+            if (imported == null) {
+                showToast("Couldn't read ${img.name}")
+                return@launch
+            }
+            val own = withContext(io) { runCatching { photoRepo.scanOwn() }.getOrDefault(emptyList()) }
+            val all = photoRepo.builtins + own
+            photos = all
+            photosOn = photosOn + imported.id
+            store.savePhotosOn(photosOn)
+            store.savePhotosSeen(store.photosSeen() + imported.id)
+            browsingDevicePhotos = false
+            loadThumbs()
+            selectMainPhoto(imported.id)
+            showToast("Main photo updated")
+        }
+    }
+
+    fun deleteImportedPhoto(photo: Photo.Own) {
+        if (!photo.imported) return
+        scope.launch {
+            val deleted = withContext(io) { photoRepo.deleteImported(photo) }
+            if (!deleted) return@launch
+            val own = withContext(io) { runCatching { photoRepo.scanOwn() }.getOrDefault(emptyList()) }
+            val all = photoRepo.builtins + own
+            photos = all
+            val ids = all.mapTo(HashSet()) { it.id }
+            val on = photosOn.filterTo(HashSet()) { it in ids }.ifEmpty { hashSetOf(all.first().id) }
+            photosOn = on
+            store.savePhotosOn(on)
+            thumbs.remove(photo.id)?.let { old ->
+                scope.launch { delay(RETIRE_AFTER_MS); runCatching { old.asAndroidBitmap().recycle() } }
+            }
+            if (currentId == photo.id || currentId !in ids) {
+                setActivePhoto(nextOn(photo.id), FADE_PREVIEW)
+            } else if (previewId == photo.id) {
+                previewId = currentId
+                showPhoto(currentId, FADE_PREVIEW)
+            }
+            showToast("Photo removed")
+        }
+    }
+
     fun changeRotation(r: Rotation) { rotation = r; store.rotation = r }
     fun changeNight(n: NightMode) { night = n; store.night = n }
+    fun changeClockSeconds(on: Boolean) { clockSeconds = on; store.clockSeconds = on }
+    fun changeClockDate(on: Boolean) { clockDate = on; store.clockDate = on }
 
-    /** Leaving Customize: keep the previewed photo if it's on, else go back to one that is. */
+    /** Leaving the Photo sheet: keep the active main photo (reverts any un-clicked hover preview). */
     private fun commitPreview() {
         val shown = wall?.photo?.id ?: currentId
         val target = when {
-            shown in photosOn -> shown
             currentId in photosOn -> currentId
             else -> nextOn(currentId)
         }
@@ -669,22 +912,39 @@ class FoyerModel(
         previewJob?.cancel()
         if (target != currentId) {
             currentId = target
+            activePhotoId = target
             store.currentPhoto = target
             store.photoSince = clock()
         }
-        if (target != shown) showPhoto(target, FADE_PREVIEW)
+        if (target != shown || wall?.style != wallStyle) showPhoto(target, FADE_PREVIEW)
     }
 
-    enum class MenuItem(val text: String) { Move("Move"), Add("Add to Home"), Remove("Remove from Home"), Hide("Hide") }
+    enum class MenuItem(val text: String) {
+        Move("Move"),
+        Add("Add to Home"),
+        Remove("Remove from Home"),
+        Hide("Hide"),
+        EditTray("Edit tray"),
+    }
 
     companion object {
         /** The model on screen, if MainActivity exists. Main thread only; ControlReceiver pokes it. */
         var live: FoyerModel? = null
 
+        fun matchPhoto(photos: List<Photo>, q: String): Photo? = photos.firstOrNull {
+            val bare = it.id.removePrefix("u:").removePrefix("i:")
+            it.id.equals(q, true) ||
+                bare.equals(q, true) ||
+                bare.substringBeforeLast('.').equals(q, true) ||
+                it.caption.equals(q, true) ||
+                (it is Photo.Builtin && (q.equals("poppy", true) || q.equals("default", true) || q.equals("home", true)))
+        }
+
         const val FADE_PHOTO = 1800
         const val FADE_PREVIEW = 700
+        const val FADE_ADJUST = 220
         const val FADE_SHARPEN = 320
-        const val PREVIEW_DEBOUNCE_MS = 250L
+        const val PREVIEW_DEBOUNCE_MS = 180L
         const val ART_WAIT_MS = 150L
         const val ART_PARALLELISM = 2
         const val FROST_CACHE = 8

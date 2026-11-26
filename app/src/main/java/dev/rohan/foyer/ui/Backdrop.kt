@@ -60,7 +60,7 @@ fun PhotoLayer(wall: Wall?, covered: () -> Float, modifier: Modifier = Modifier)
     LaunchedEffect(wall) {
         val w = wall ?: return@LaunchedEffect
         val cur = current
-        if (cur == null || cur.photo.id != w.photo.id) {
+        if (cur == null || cur.photo.id != w.photo.id || cur.style != w.style) {
             previous = cur
             current = w
             sharpen.snapTo(if (w.full != null) 1f else 0f)

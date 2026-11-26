@@ -10,6 +10,7 @@ import androidx.annotation.DrawableRes
 import java.io.File
 import kotlin.math.ceil
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
  * Every bitmap decode in Foyer goes through here, so every bitmap is decoded at the size it's drawn.
@@ -83,24 +84,28 @@ object Images {
     }
 
     /**
-     * A wallpaper for the screen: decoded once in software at 1920x1080, the mockup's three scrims
-     * painted in, then moved to graphics memory. On screen that's one full-screen pass instead of
-     * four, which is what this GPU can afford. Transient cost: one 8 MB software bitmap.
+     * A wallpaper for the screen: decoded once in software at 1920x1080, framed/zoomed if needed,
+     * the scrims painted in, then moved to graphics memory. On screen that's one full-screen pass
+     * instead of four, which is what this GPU can afford. Transient cost: one 8 MB software bitmap.
      */
-    fun wallResource(res: Resources, @DrawableRes id: Int): Bitmap? = bakeWall {
-        if (hardware) {
+    fun wallResource(res: Resources, @DrawableRes id: Int, style: WallStyle = WallStyle()): Bitmap? = bakeWall(style.brightness) {
+        val raw = if (hardware) {
             ImageDecoder.decodeBitmap(ImageDecoder.createSource(res, id)) { d, _, _ ->
-                d.setTargetSize(WALL_W, WALL_H)
+                if (style.zoom == 100 && style.position == PhotoPosition.Center) d.setTargetSize(WALL_W, WALL_H)
                 d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 d.isMutableRequired = true
             }
         } else {
             BitmapFactory.decodeResource(res, id, BitmapFactory.Options().apply { inScaled = false; inMutable = true })
-                ?.let { scaleTo(it, WALL_W, WALL_H) }
+        } ?: return@bakeWall null
+        if (style.zoom == 100 && style.position == PhotoPosition.Center) {
+            scaleTo(raw, WALL_W, WALL_H)
+        } else {
+            cropToWall(raw, style.position.alignY, style.zoom).also { if (it !== raw) raw.recycle() }
         }
     }
 
-    fun wallFile(f: File): Bitmap? = bakeWall {
+    fun wallFile(f: File, brightness: PhotoBrightness = PhotoBrightness.Normal): Bitmap? = bakeWall(brightness) {
         if (hardware) {
             ImageDecoder.decodeBitmap(ImageDecoder.createSource(f)) { d, _, _ ->
                 d.setTargetSize(WALL_W, WALL_H)
@@ -112,26 +117,33 @@ object Images {
         }
     }
 
-    private inline fun bakeWall(decode: () -> Bitmap?): Bitmap? = runCatching {
+    private inline fun bakeWall(brightness: PhotoBrightness, decode: () -> Bitmap?): Bitmap? = runCatching {
         val src = decode() ?: return null
         val b = if (src.isMutable && src.config == Bitmap.Config.ARGB_8888) src
         else src.copy(Bitmap.Config.ARGB_8888, true).also { if (it !== src) src.recycle() }
-        bakeScrims(b)
+        bakeScrims(b, brightness)
         toDisplay(b)
     }.getOrNull()
 
-    /** The scrims in 1920-wide px: top fade (behind the centred clock), bottom fade (behind the shelf). */
-    fun bakeScrims(b: Bitmap) {
+    /** The scrims in 1920-wide px: optional dim veil, top fade (behind the centred clock), bottom fade (behind the shelf). */
+    fun bakeScrims(b: Bitmap, brightness: PhotoBrightness = PhotoBrightness.Normal) {
         val c = android.graphics.Canvas(b)
         val w = b.width.toFloat()
         val h = b.height.toFloat()
         fun shade(a: Float) = (Math.round(a * 255) shl 24) or 0x05070B
         val p = android.graphics.Paint(android.graphics.Paint.DITHER_FLAG)
+        if (brightness.dim > 0f) {
+            p.color = shade(brightness.dim)
+            c.drawRect(0f, 0f, w, h, p)
+        }
         val clamp = android.graphics.Shader.TileMode.CLAMP
-        p.shader = android.graphics.LinearGradient(0f, 0f, 0f, h * 0.24f, shade(dev.rohan.foyer.ui.TOP_SCRIM), shade(0f), clamp)
+        p.shader = android.graphics.LinearGradient(0f, 0f, 0f, h * 0.24f, shade(brightness.topScrim), shade(0f), clamp)
         c.drawRect(0f, 0f, w, h * 0.24f, p)
         p.shader = android.graphics.LinearGradient(
-            0f, h * 0.44f, 0f, h, intArrayOf(shade(0f), shade(0.42f), shade(0.82f)), floatArrayOf(0f, 0.26f / 0.56f, 1f), clamp,
+            0f, h * 0.44f, 0f, h,
+            intArrayOf(shade(0f), shade(brightness.bottomMid), shade(brightness.bottomEnd)),
+            floatArrayOf(0f, 0.26f / 0.56f, 1f),
+            clamp,
         )
         c.drawRect(0f, h * 0.44f, w, h, p)
     }
@@ -143,6 +155,29 @@ object Images {
 
     fun smallFile(f: File): Bitmap? = runCatching {
         BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = 8 })
+    }.getOrNull()
+
+    /** Thumbnail of an arbitrary image file on the Fire TV, centre-cropped to [THUMB_W] x [THUMB_H]. */
+    fun thumbFile(f: File): Bitmap? = runCatching {
+        if (hardware) {
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(f)) { d, info, _ ->
+                val (sw, sh, x, y) = cover(info.size.width, info.size.height, THUMB_W, THUMB_H)
+                d.setTargetSize(sw, sh)
+                d.crop = android.graphics.Rect(x, y, x + THUMB_W, y + THUMB_H)
+                d.allocator = ImageDecoder.ALLOCATOR_HARDWARE
+            }
+        } else {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(f.path, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+            var s = 1
+            while (bounds.outWidth / (s * 2) >= THUMB_W && bounds.outHeight / (s * 2) >= THUMB_H) s *= 2
+            BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = s })?.let { src ->
+                val (sw, sh, x, y) = cover(src.width, src.height, THUMB_W, THUMB_H)
+                val scaled = Bitmap.createScaledBitmap(src, sw, sh, true).also { if (it !== src) src.recycle() }
+                Bitmap.createBitmap(scaled, x, y, THUMB_W, THUMB_H).also { if (it !== scaled) scaled.recycle() }
+            }
+        }
     }.getOrNull()
 
     /** Draws an app banner (or any drawable) to fill a tile, centre-cropped. */
@@ -182,16 +217,33 @@ object Images {
         return s
     }
 
-    /** Centre-crop to 16:9 and scale to 1920x1080 (for pushed photos, cached once). */
-    fun cropToWall(src: Bitmap): Bitmap {
+    /**
+     * 16:9 crop rectangle inside a [w] x [h] image with vertical alignment [alignY] (0 = top,
+     * 0.5 = centre, 1 = bottom) and [zoom] percent (100 = fill, 150 = 1.5x zoom), as
+     * (left, top, cropW, cropH). Pure math, so it's JVM-testable.
+     */
+    fun wallCrop(w: Int, h: Int, alignY: Float = 0.5f, zoom: Int = 100): IntArray {
         val target = WALL_W / WALL_H.toFloat()
-        val (cw, ch) = if (src.width / src.height.toFloat() > target) {
-            (src.height * target).toInt() to src.height
+        val (baseW, baseH) = if (w / h.toFloat() > target) {
+            (h * target) to h.toFloat()
         } else {
-            src.width to (src.width / target).toInt()
+            w.toFloat() to (w / target)
         }
-        val cropped = Bitmap.createBitmap(src, (src.width - cw) / 2, (src.height - ch) / 2, cw, ch)
-        val out = Bitmap.createScaledBitmap(cropped, WALL_W, WALL_H, true)
+        val z = (zoom / 100f).coerceAtLeast(1f)
+        val cw = (baseW / z).roundToInt().coerceIn(1, w)
+        val ch = (baseH / z).roundToInt().coerceIn(1, h)
+        val left = ((w - cw) / 2).coerceIn(0, w - cw)
+        val top = ((h - ch) * alignY.coerceIn(0f, 1f)).roundToInt().coerceIn(0, h - ch)
+        return intArrayOf(left, top, cw, ch)
+    }
+
+    /** Crop to 16:9 with [alignY] and [zoom], then scale to 1920x1080. */
+    fun cropToWall(src: Bitmap, alignY: Float = 0.5f, zoom: Int = 100): Bitmap {
+        val (left, top, cw, ch) = wallCrop(src.width, src.height, alignY, zoom)
+        val cropped = if (left == 0 && top == 0 && cw == src.width && ch == src.height) src
+        else Bitmap.createBitmap(src, left, top, cw, ch)
+        val out = if (cropped.width == WALL_W && cropped.height == WALL_H) cropped
+        else Bitmap.createScaledBitmap(cropped, WALL_W, WALL_H, true)
         if (cropped !== src && cropped !== out) cropped.recycle()
         return out
     }

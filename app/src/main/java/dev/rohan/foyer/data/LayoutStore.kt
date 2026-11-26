@@ -10,6 +10,31 @@ enum class Rotation(val millis: Long) {
 
 enum class NightMode { Auto, Always, Off }
 
+/** Vertical framing for the main wallpaper when cropped or zoomed. */
+enum class PhotoPosition(val alignY: Float, val label: String) {
+    Top(0f, "Top"),
+    Center(0.5f, "Center"),
+    Bottom(1f, "Bottom");
+}
+
+/** Scrim and veil strength over the main wallpaper. Normal matches upstream's exact scrims. */
+enum class PhotoBrightness(val dim: Float, val topScrim: Float, val bottomMid: Float, val bottomEnd: Float, val label: String) {
+    Bright(0f, 0.30f, 0.28f, 0.68f, "Bright"),
+    Normal(0f, 0.45f, 0.42f, 0.82f, "Normal"),
+    Dim(0.28f, 0.50f, 0.48f, 0.86f, "Dim");
+}
+
+/** How the main wallpaper is framed and toned. Baked once into the 1920x1080 display bitmap. */
+data class WallStyle(
+    val position: PhotoPosition = PhotoPosition.Center,
+    val zoom: Int = 100,
+    val brightness: PhotoBrightness = PhotoBrightness.Normal,
+) {
+    companion object {
+        val ZOOM_OPTIONS = listOf(100, 115, 130, 150)
+    }
+}
+
 /** Everything Foyer remembers, in one SharedPreferences file. Writes are async (apply). */
 class LayoutStore(context: Context) {
     private val prefs: SharedPreferences = context.getSharedPreferences("foyer", Context.MODE_PRIVATE)
@@ -60,6 +85,26 @@ class LayoutStore(context: Context) {
         get() = prefs.getString(K_ROTATION, null)?.let { runCatching { Rotation.valueOf(it) }.getOrNull() } ?: Rotation.Never
         set(v) = prefs.edit { putString(K_ROTATION, v.name) }
 
+    var photoPosition: PhotoPosition
+        get() = prefs.getString(K_PHOTO_POSITION, null)?.let { runCatching { PhotoPosition.valueOf(it) }.getOrNull() } ?: PhotoPosition.Center
+        set(v) = prefs.edit { putString(K_PHOTO_POSITION, v.name) }
+
+    var photoZoom: Int
+        get() = prefs.getInt(K_PHOTO_ZOOM, 100).let { if (it in WallStyle.ZOOM_OPTIONS) it else 100 }
+        set(v) = prefs.edit { putInt(K_PHOTO_ZOOM, if (v in WallStyle.ZOOM_OPTIONS) v else 100) }
+
+    var photoBrightness: PhotoBrightness
+        get() = prefs.getString(K_PHOTO_BRIGHTNESS, null)?.let { runCatching { PhotoBrightness.valueOf(it) }.getOrNull() } ?: PhotoBrightness.Normal
+        set(v) = prefs.edit { putString(K_PHOTO_BRIGHTNESS, v.name) }
+
+    var wallStyle: WallStyle
+        get() = WallStyle(photoPosition, photoZoom, photoBrightness)
+        set(v) = prefs.edit {
+            putString(K_PHOTO_POSITION, v.position.name)
+            putInt(K_PHOTO_ZOOM, if (v.zoom in WallStyle.ZOOM_OPTIONS) v.zoom else 100)
+            putString(K_PHOTO_BRIGHTNESS, v.brightness.name)
+        }
+
     var night: NightMode
         get() = prefs.getString(K_NIGHT, null)?.let { runCatching { NightMode.valueOf(it) }.getOrNull() } ?: NightMode.Auto
         set(v) = prefs.edit { putString(K_NIGHT, v.name) }
@@ -101,6 +146,9 @@ class LayoutStore(context: Context) {
         const val K_PHOTO = "photo"
         const val K_PHOTO_SINCE = "photo_since"
         const val K_ROTATION = "rotation"
+        const val K_PHOTO_POSITION = "photo_position"
+        const val K_PHOTO_ZOOM = "photo_zoom"
+        const val K_PHOTO_BRIGHTNESS = "photo_brightness"
         const val K_NIGHT = "night"
         const val K_NIGHT_FROM = "night_from"
         const val K_NIGHT_TO = "night_to"

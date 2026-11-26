@@ -9,6 +9,7 @@ import dev.rohan.foyer.data.App
 import dev.rohan.foyer.data.AppRules
 import dev.rohan.foyer.data.Layout
 import dev.rohan.foyer.data.LayoutStore
+import dev.rohan.foyer.data.PhotoRepository
 import dev.rohan.foyer.data.Settings
 import org.json.JSONArray
 import org.json.JSONObject
@@ -21,7 +22,7 @@ import org.json.JSONObject
  *   adb shell am broadcast -n com.sean.foyer/dev.rohan.foyer.ControlReceiver --es cmd get
  *
  * homectl wraps this. Commands work whether or not Foyer is on screen: they write
- * LayoutStore, and a running Foyer re-reads it (FoyerModel.reload). Only photo/rescan/ui need it running.
+ * LayoutStore, and a running Foyer re-reads it (FoyerModel.reload). Only rescan/ui/photo next need it running.
  */
 class ControlReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -60,6 +61,7 @@ class Control(private val context: Context) {
             "get" -> state().toString(2)
             "config" -> config().toString(2)
             "apps" -> apps.joinToString("\n") { "${it.pkg}\t${it.label}" }
+            "tray" -> formatShelf(layout())
             "apply" -> {
                 write(settings(file(i, "apply"), whenBad = "nothing was changed"))
                 changed()
@@ -107,17 +109,27 @@ class Control(private val context: Context) {
                 "launched $p"
             }
             "photo" -> {
-                val m = running()
-                when (val q = need(arg, "photo next|<name>")) {
-                    "next" -> m.nextPhoto()
-                    else -> if (!m.showPhotoNamed(q)) throw ControlError("no photo called $q (see: homectl get)")
+                val q = need(arg, "photo next|<name>")
+                if (q.equals("next", ignoreCase = true)) {
+                    running().nextPhoto()
+                    "ok"
+                } else {
+                    val repo = PhotoRepository(context)
+                    val all = repo.builtins + repo.scanOwn()
+                    val hit = FoyerModel.matchPhoto(all, q)
+                        ?: throw ControlError("no photo called $q (see: homectl get)")
+                    store.currentPhoto = hit.id
+                    store.photoSince = System.currentTimeMillis()
+                    val on = store.photosOn()
+                    if (on != null && hit.id !in on) store.savePhotosOn(on + hit.id)
+                    changed()
+                    "main photo: ${hit.caption ?: hit.id}"
                 }
-                "ok"
             }
             "rescan" -> { running().reload(); "ok" }
             "ui" -> {
-                val where = need(arg, "ui home|apps|customize|settings")
-                if (!running().showUi(where)) throw ControlError("ui takes home, apps, customize or settings")
+                val where = need(arg, "ui home|apps|tray|photo|customize|settings")
+                if (!running().showUi(where)) throw ControlError("ui takes home, apps, tray, photo, customize or settings")
                 "ok"
             }
             "reset" -> { store.clear(); changed(); "reset to first-run defaults" }
@@ -136,8 +148,12 @@ class Control(private val context: Context) {
         val next = op(layout(), p)
         store.saveLayout(next)
         changed()
+        return formatShelf(next)
+    }
+
+    private fun formatShelf(l: Layout): String {
         val byPkg = apps.associateBy { it.pkg }
-        return next.visibleShelf(installed()).mapIndexed { i, s -> "${i + 1}. ${byPkg[s]?.label ?: s}\t$s" }
+        return l.visibleShelf(installed()).mapIndexed { i, s -> "${i + 1}. ${byPkg[s]?.label ?: s}\t$s" }
             .joinToString("\n").ifEmpty { "(home row is empty)" }
     }
 
@@ -178,6 +194,9 @@ class Control(private val context: Context) {
             seconds = store.clockSeconds, date = store.clockDate,
             night = store.night, nightFrom = store.nightFrom, nightTo = store.nightTo,
             rotation = store.rotation,
+            photoPosition = store.photoPosition,
+            photoZoom = store.photoZoom,
+            photoBrightness = store.photoBrightness,
         )
     }
 
@@ -211,6 +230,9 @@ class Control(private val context: Context) {
         s.nightFrom?.let { store.nightFrom = it }
         s.nightTo?.let { store.nightTo = it }
         s.rotation?.let { store.rotation = it }
+        s.photoPosition?.let { store.photoPosition = it }
+        s.photoZoom?.let { store.photoZoom = it }
+        s.photoBrightness?.let { store.photoBrightness = it }
     }
 
     /** `homectl set <key> <value>` as a config fragment; [Settings.parse] checks the value. */
@@ -221,7 +243,10 @@ class Control(private val context: Context) {
         "night_from" -> JSONObject().put("night", JSONObject().put("from", v.toIntOrNull() ?: v))
         "night_to" -> JSONObject().put("night", JSONObject().put("to", v.toIntOrNull() ?: v))
         "rotation" -> JSONObject().put("photos", JSONObject().put("rotation", v))
-        else -> throw ControlError("set takes seconds, date, night, night_from, night_to or rotation")
+        "position" -> JSONObject().put("photos", JSONObject().put("position", v))
+        "zoom" -> JSONObject().put("photos", JSONObject().put("zoom", v.toIntOrNull() ?: v))
+        "brightness" -> JSONObject().put("photos", JSONObject().put("brightness", v))
+        else -> throw ControlError("set takes seconds, date, night, night_from, night_to, rotation, position, zoom or brightness")
     }
 
     // ---- state ----------------------------------------------------------------------------------
@@ -242,6 +267,8 @@ class Control(private val context: Context) {
                     null -> null
                     Overlay.None -> "none"
                     Overlay.AllApps -> "apps"
+                    Overlay.EditTray -> "tray"
+                    Overlay.Photo -> "photo"
                     Overlay.Customize -> "customize"
                     is Overlay.Menu -> "menu"
                 })
@@ -283,9 +310,12 @@ class Control(private val context: Context) {
   get                       everything: settings, home row, apps, photos, what's on screen
   config                    settings only, in config.json's shape
   apps                      installed apps: package <tab> label
+  tray                      apps currently on the home tray, numbered
   apply  (b64=<json>)       replace the parts of the settings named in the json; a bad value changes nothing
   diff   (b64=<json>)       what apply would change: "in sync", or one line per difference
-  set <key> <value>         seconds on|off, date on|off, night Auto|Always|Off, night_from 0-23, night_to 0-23, rotation Never|FiveMinutes|Hourly|Daily
+  set <key> <value>         seconds on|off, date on|off, night Auto|Always|Off, night_from 0-23, night_to 0-23,
+                            rotation Never|FiveMinutes|Hourly|Daily, position Top|Center|Bottom,
+                            zoom 100|115|130|150, brightness Bright|Normal|Dim
   add <app> [position]      put an app on the home row (end, or 1-based position)
   remove <app>              take it off the home row
   move <app> <position>     move it along the home row
@@ -294,9 +324,9 @@ class Control(private val context: Context) {
   which <app>               the package an app name resolves to
   art [app]                 re-read tile art (after pushing /sdcard/Pictures/Foyer/art/<package>.jpg)
   launch <app>              open an app
-  photo next|<name>         change the wallpaper now            (Foyer must be running)
+  photo next|<name>         change the main wallpaper (use 'poppy' for the built-in photo)
   rescan                    re-read apps, photos and settings   (Foyer must be running)
-  ui home|apps|customize|settings                               (Foyer must be running)
+  ui home|apps|tray|photo|customize|settings                    (Foyer must be running)
   reset                     forget everything, back to first-run defaults
 <app> is a package or any unambiguous part of its name: netflix, prime, stremio."""
     }

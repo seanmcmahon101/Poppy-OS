@@ -128,9 +128,11 @@ Settings (source of truth: config.json next to this script)
   config                    the TV's settings, config.json-shaped
   set <key> <value>         seconds on|off · date on|off · night Auto|Always|Off
                             night_from 0-23 · night_to 0-23 · rotation Never|FiveMinutes|Hourly|Daily
+                            position Top|Center|Bottom · zoom 100|115|130|150 · brightness Bright|Normal|Dim
 
-Home row and apps (<app> = package or any unambiguous bit of its name)
+Home row / tray (<app> = package or any unambiguous bit of its name)
   apps                      installed apps: package, label
+  tray [app...]             show the current tray, or replace it in one command (e.g. tray netflix youtube stremio)
   add <app> [pos]           onto the home row (end, or 1-based position)
   remove <app>              off the home row
   move <app> <pos>          along the home row
@@ -142,13 +144,14 @@ Home row and apps (<app> = package or any unambiguous bit of its name)
   launch <app>              open it
 
 Photos (/sdcard/Pictures/Foyer; the file name is the caption)
-  wall <image>...           push photos (Foyer crops to 16:9 itself)
+  wall [--keep] <image>...  push photos and set the first as the main photo (--keep only adds it)
+  main-pic <image>          push an image and make it the main photo immediately
   unwall <file name>        delete one from the TV
-  photo next|<name>         show one now
+  photo next|<name>         show one now ('poppy' for the built-in photo)
 
 Screen and setup
   open                      bring Foyer to the front (never 'am start -S': it kills Home on Fire's hook)
-  ui home|apps|customize|settings
+  ui home|apps|tray|photo|customize|settings
   key <key>...              remote keys: up down left right ok back home menu play rew ff sleep wake
                             (or any KEYCODE_*); they reach whatever is on screen
   rescan                    re-read apps, photos, settings
@@ -224,11 +227,50 @@ case "$cmd" in
     ctl_args art "$p" >/dev/null || echo "(couldn't tell Foyer; it picks the art up when it next starts)"
     ;;
 
-  wall)
-    [[ $# -ge 1 ]] || { echo "usage: homectl wall <image>..." >&2; exit 2; }
+  tray)
+    if [[ $# -eq 0 ]]; then
+      ctl tray
+    else
+      pkgs=()
+      for a in "$@"; do
+        p="$(ctl_args which "$a")" || { echo "$p" >&2; exit 1; }
+        [[ "$p" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$ ]] || { echo "homectl: '$p' isn't a package" >&2; exit 1; }
+        pkgs+=("$p")
+      done
+      json='{"shelf":['
+      sep=""
+      for p in "${pkgs[@]}"; do
+        json+="${sep}\"${p}\""
+        sep=","
+      done
+      json+=']}'
+      b="$(printf '%s' "$json" | base64 -w0 2>/dev/null || printf '%s' "$json" | base64 | tr -d '\n')"
+      ctl apply --es b64 "$b" >/dev/null
+      ctl tray
+    fi
+    ;;
+
+  wall|main-pic)
+    keep=0
+    if [[ "${1:-}" == "--keep" ]]; then keep=1; shift; fi
+    [[ $# -ge 1 ]] || { echo "usage: homectl wall [--keep] <image>..." >&2; exit 2; }
     sh_ "mkdir -p $PHOTO_DIR" >/dev/null
-    for img in "$@"; do adb push "$(local_path "$img")" "$PHOTO_DIR/" >/dev/null && echo "pushed $(basename "$img")"; done
-    ctl rescan >/dev/null 2>&1 || echo "(Foyer isn't running; it picks them up when it opens)"
+    first=""
+    for img in "$@"; do
+      [[ -f "$img" ]] || { echo "homectl: no $img" >&2; exit 2; }
+      base="$(basename "$img")"
+      adb push "$(local_path "$img")" "$PHOTO_DIR/" >/dev/null && echo "pushed $base"
+      [[ -z "$first" ]] && first="$base"
+    done
+    if [[ $keep == 0 && -n "$first" ]]; then
+      if ctl_args photo "u:$first" >/dev/null; then
+        echo "main photo: $first"
+      else
+        echo "(pushed, couldn't switch live; Foyer picks it up when it opens)"
+      fi
+    else
+      ctl rescan >/dev/null 2>&1 || echo "(Foyer isn't running; it picks them up when it opens)"
+    fi
     ;;
   unwall)
     [[ $# -ge 1 ]] || { echo "usage: homectl unwall <file name>" >&2; exit 2; }

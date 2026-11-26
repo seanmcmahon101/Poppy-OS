@@ -20,6 +20,9 @@ data class Settings(
     val nightFrom: Int? = null,
     val nightTo: Int? = null,
     val rotation: Rotation? = null,
+    val photoPosition: PhotoPosition? = null,
+    val photoZoom: Int? = null,
+    val photoBrightness: PhotoBrightness? = null,
 ) {
     /**
      * config.json's shape: parts in a fixed order, hidden and labels sorted. With [comment], the
@@ -41,7 +44,14 @@ data class Settings(
                 nightTo?.let { put("to", it) }
             })
         }
-        rotation?.let { j.put("photos", JSONObject().put("rotation", it.name)) }
+        if (rotation != null || photoPosition != null || photoZoom != null || photoBrightness != null) {
+            j.put("photos", JSONObject().apply {
+                rotation?.let { put("rotation", it.name) }
+                photoPosition?.let { put("position", it.name) }
+                photoZoom?.let { put("zoom", it) }
+                photoBrightness?.let { put("brightness", it.name) }
+            })
+        }
         return j
     }
 
@@ -85,6 +95,9 @@ data class Settings(
         scalar("night.from", nightFrom, want.nightFrom)
         scalar("night.to", nightTo, want.nightTo)
         scalar("photos.rotation", rotation, want.rotation)
+        scalar("photos.position", photoPosition, want.photoPosition)
+        scalar("photos.zoom", photoZoom, want.photoZoom)
+        scalar("photos.brightness", photoBrightness, want.photoBrightness)
     }
 
     companion object {
@@ -110,6 +123,9 @@ data class Settings(
             var nightFrom: Int? = null
             var nightTo: Int? = null
             var rotation: Rotation? = null
+            var photoPosition: PhotoPosition? = null
+            var photoZoom: Int? = null
+            var photoBrightness: PhotoBrightness? = null
 
             for (key in j.keys().asSequence().toList()) {
                 val v = j.get(key)
@@ -130,14 +146,19 @@ data class Settings(
                             "to" -> nightTo = hour("night.to", x, problems)
                         }
                     }
-                    "photos" -> section(key, v, problems, "rotation") { _, x ->
-                        rotation = enumOf<Rotation>("photos.rotation", x, problems)
+                    "photos" -> section(key, v, problems, "rotation", "position", "zoom", "brightness") { k, x ->
+                        when (k) {
+                            "rotation" -> rotation = enumOf<Rotation>("photos.rotation", x, problems)
+                            "position" -> photoPosition = enumOf<PhotoPosition>("photos.position", x, problems)
+                            "zoom" -> photoZoom = zoom("photos.zoom", x, problems)
+                            "brightness" -> photoBrightness = enumOf<PhotoBrightness>("photos.brightness", x, problems)
+                        }
                     }
                     else -> if (!key.startsWith("$")) problems += "$key: unknown setting (allowed: ${SECTIONS.joinToString()})"
                 }
             }
             when (problems.size) {
-                0 -> return Settings(shelf, hidden, labels, seconds, date, night, nightFrom, nightTo, rotation)
+                0 -> return Settings(shelf, hidden, labels, seconds, date, night, nightFrom, nightTo, rotation, photoPosition, photoZoom, photoBrightness)
                 1 -> throw IllegalArgumentException(problems[0])
                 else -> throw IllegalArgumentException("${problems.size} problems:\n" + problems.joinToString("\n") { "  $it" })
             }
@@ -192,6 +213,14 @@ data class Settings(
             val d = (v as? Number)?.toDouble()
             if (d != null && d == Math.floor(d) && d in 0.0..23.0) return d.toInt()
             problems += "$name: must be an hour 0-23, got ${show(v)}"
+            return null
+        }
+
+        private fun zoom(name: String, v: Any, problems: MutableList<String>): Int? {
+            val d = (v as? Number)?.toDouble()
+            val n = if (d != null && d == Math.floor(d)) d.toInt() else null
+            if (n != null && n in WallStyle.ZOOM_OPTIONS) return n
+            problems += "$name: must be one of ${WallStyle.ZOOM_OPTIONS.joinToString()}, got ${show(v)}"
             return null
         }
 

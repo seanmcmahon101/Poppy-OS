@@ -150,6 +150,15 @@ fun Shelf(
                 centerX = Dims.Margin.value + index * STEP + TILE_W / 2 - target,
                 visible = !model.inTopBar || moving != null,
             )
+        } else {
+            BasicText(
+                "No apps in your tray — press Up to Edit tray",
+                style = Type.RowNote.copy(color = Ink.Mist),
+                modifier = Modifier
+                    .align(androidx.compose.ui.Alignment.BottomCenter)
+                    .padding(bottom = 86.dp)
+                    .testTag("emptyTrayHint"),
+            )
         }
     }
 }

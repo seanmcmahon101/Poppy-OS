@@ -2,8 +2,8 @@ package dev.rohan.foyer.ui
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,13 +14,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.ui.layout.layout
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
@@ -34,30 +30,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import dev.rohan.foyer.FoyerModel
-import dev.rohan.foyer.R
 import dev.rohan.foyer.data.App
 import dev.rohan.foyer.data.NightMode
-import dev.rohan.foyer.data.Photo
 import dev.rohan.foyer.data.Rotation
 import kotlin.math.roundToInt
 
@@ -122,38 +113,45 @@ fun AllAppsSheet(
     }
     Sheet(height, backdrop, shown, modifier) {
         Column(Modifier.padding(top = 28.dp, start = Dims.Margin, end = Dims.Margin)) {
-            BasicText("All apps", style = Type.SheetTitle)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText("All apps", style = Type.SheetTitle)
+                BasicText("Hold OK or Menu for options", style = Type.RowNote)
+            }
             Spacer(Modifier.height(4.dp))
             androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides rowSnap) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .height(gridH + pad * 2)
-                    .verticalScroll(scroll)
-                    .onPreviewKeyEvent { e ->
-                        if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                        val d = e.dpad() ?: return@onPreviewKeyEvent false
-                        val i = apps.indexOfFirst { it.pkg == targets.gridPkg }
-                        when (d) {
-                            Dpad.Up -> if (i in 0 until COLUMNS) model.closeAllApps(targets.gridPkg) else fm.moveFocus(FocusDirection.Up)
-                            Dpad.Down -> if (!fm.moveFocus(FocusDirection.Down) && i >= 0) {
-                                // Partial last row: drop to the last app.
-                                if (i / COLUMNS < (apps.size - 1) / COLUMNS) targets.mini(apps.last().pkg).tryFocus()
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(gridH + pad * 2)
+                        .verticalScroll(scroll)
+                        .onPreviewKeyEvent { e ->
+                            if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            val d = e.dpad() ?: return@onPreviewKeyEvent false
+                            val i = apps.indexOfFirst { it.pkg == targets.gridPkg }
+                            when (d) {
+                                Dpad.Up -> if (i in 0 until COLUMNS) model.closeAllApps(targets.gridPkg) else fm.moveFocus(FocusDirection.Up)
+                                Dpad.Down -> if (!fm.moveFocus(FocusDirection.Down) && i >= 0) {
+                                    // Partial last row: drop to the last app.
+                                    if (i / COLUMNS < (apps.size - 1) / COLUMNS) targets.mini(apps.last().pkg).tryFocus()
+                                }
+                                Dpad.Left -> if (i % COLUMNS != 0) fm.moveFocus(FocusDirection.Left)
+                                Dpad.Right -> if (i % COLUMNS != COLUMNS - 1) fm.moveFocus(FocusDirection.Right)
                             }
-                            Dpad.Left -> if (i % COLUMNS != 0) fm.moveFocus(FocusDirection.Left)
-                            Dpad.Right -> if (i % COLUMNS != COLUMNS - 1) fm.moveFocus(FocusDirection.Right)
+                            true
                         }
-                        true
-                    }
-                    .padding(vertical = pad),
-                verticalArrangement = Arrangement.spacedBy(Dims.MiniGapY),
-            ) {
-                apps.chunked(COLUMNS).forEach { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(Dims.MiniGapX)) {
-                        row.forEach { app -> Mini(app, model, targets, enabled) }
+                        .padding(vertical = pad),
+                    verticalArrangement = Arrangement.spacedBy(Dims.MiniGapY),
+                ) {
+                    apps.chunked(COLUMNS).forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(Dims.MiniGapX)) {
+                            row.forEach { app -> Mini(app, model, targets, enabled) }
+                        }
                     }
                 }
-            }
             }
         }
         // More rows below: the same soft chevron as the shelf's drawer hint.
@@ -209,17 +207,15 @@ private fun Mini(app: App, model: FoyerModel, targets: Targets, enabled: Boolean
 }
 
 // =============================================================================================
-// Customize
-
-private val ThumbW = 120.dp
-private val ThumbH = 67.5.dp
+// Customize (Clock, Photo rotation, Night warmth, Hidden apps)
 
 @Composable
 fun CustomizeSheet(
     model: FoyerModel,
     backdrop: Backdrop?,
     shown: () -> Float,
-    firstFocus: androidx.compose.ui.focus.FocusRequester,
+    enabled: Boolean,
+    firstFocus: FocusRequester,
     modifier: Modifier = Modifier,
 ) {
     val fm = LocalFocusManager.current
@@ -238,56 +234,71 @@ fun CustomizeSheet(
                     }
                 }
                 .verticalScroll(rememberScrollState())
-                .padding(top = 28.dp, start = Dims.Margin, end = Dims.Margin, bottom = 20.dp),
+                .padding(top = 24.dp, start = Dims.Margin, end = Dims.Margin, bottom = 20.dp),
         ) {
-            BasicText("Customize", style = Type.SheetTitle)
-            Spacer(Modifier.height(12.dp))
+            BasicText("Customize", style = Type.SheetTitle.copy(color = Ink.Paper))
+            Spacer(Modifier.height(14.dp))
 
-            RowTitle("Photos")
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                val current = model.wall?.photo?.id
-                model.photos.forEach { p ->
-                    Thumb(
-                        photo = p, model = model,
-                        modifier = if (p.id == current) Modifier.focusRequester(firstFocus) else Modifier,
+            Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+                Column {
+                    RowTitle("Clock seconds")
+                    Segmented(
+                        options = listOf(true to "On", false to "Off"),
+                        selected = model.clockSeconds,
+                        tag = "clock_seconds",
+                        onSelect = model::changeClockSeconds,
+                        enabled = enabled,
+                        firstFocus = firstFocus,
                     )
                 }
-                if (model.photos.none { it is Photo.Own }) AddYourOwn()
-            }
-
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(32.dp)) {
                 Column {
-                    RowTitle("Change photo")
+                    RowTitle("Show date")
                     Segmented(
-                        options = listOf(
-                            Rotation.Never to "Never", Rotation.FiveMinutes to "Every 5 minutes",
-                            Rotation.Hourly to "Every hour", Rotation.Daily to "Every day",
-                        ),
-                        selected = model.rotation, tag = "rotation", onSelect = model::changeRotation,
+                        options = listOf(true to "On", false to "Off"),
+                        selected = model.clockDate,
+                        tag = "clock_date",
+                        onSelect = model::changeClockDate,
+                        enabled = enabled,
                     )
                 }
                 Column {
                     RowTitle("Night warmth")
                     Segmented(
                         options = listOf(NightMode.Auto to "Auto", NightMode.Always to "Always", NightMode.Off to "Off"),
-                        selected = model.night, tag = "night", onSelect = model::changeNight,
+                        selected = model.night,
+                        tag = "night",
+                        onSelect = model::changeNight,
+                        enabled = enabled,
                     )
                 }
             }
 
+            Spacer(Modifier.height(14.dp))
+            Column {
+                RowTitle("Auto-change photo")
+                Segmented(
+                    options = listOf(
+                        Rotation.Never to "Never",
+                        Rotation.FiveMinutes to "Every 5 minutes",
+                        Rotation.Hourly to "Every hour",
+                        Rotation.Daily to "Every day",
+                    ),
+                    selected = model.rotation,
+                    tag = "rotation",
+                    onSelect = model::changeRotation,
+                    enabled = enabled,
+                )
+            }
+
             val hidden = model.hiddenApps
             if (hidden.isNotEmpty()) {
-                Spacer(Modifier.height(12.dp))
-                RowTitle("Hidden apps")
+                Spacer(Modifier.height(14.dp))
+                RowTitle("Hidden apps — OK to unhide")
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    hidden.forEach { app -> HiddenApp(app, model) }
+                    hidden.forEach { app -> HiddenApp(app, model, enabled = enabled) }
                 }
             }
         }
@@ -295,85 +306,22 @@ fun CustomizeSheet(
 }
 
 @Composable
-private fun RowTitle(text: String) {
+internal fun RowTitle(text: String) {
     BasicText(text, style = Type.RowNote.copy(color = Ink.Mist), modifier = Modifier.padding(bottom = 6.dp))
 }
 
 @Composable
-private fun Thumb(photo: Photo, model: FoyerModel, modifier: Modifier) {
-    var focused by remember { mutableStateOf(false) }
-    val f = remember { Animatable(0f) }
-    LaunchedEffect(focused) { f.animateTo(if (focused) 1f else 0f, tween(260, easing = Motion.Lift)) }
-    val on = photo.id in model.photosOn
-    val onA = remember { Animatable(if (on) 1f else 0f) }
-    LaunchedEffect(on) { onA.animateTo(if (on) 1f else 0f, tween(200)) }
-    val clipShape = RoundedCornerShape(8.dp)
-    val img = model.thumbs[photo.id]
-    Box(
-        modifier
-            .size(ThumbW, ThumbH)
-            .graphicsLayer {
-                val p = f.value
-                scaleX = 1f + 0.08f * p
-                scaleY = 1f + 0.08f * p
-                shadowElevation = (2.dp + 14.dp * p.coerceIn(0f, 1f)).toPx()
-                shape = clipShape
-                clip = true
-            }
-            .onFocusChanged {
-                focused = it.isFocused
-                if (it.isFocused) model.preview(photo.id)
-            }
-            .remoteKeys(onClick = { model.togglePhoto(photo.id) })
-            .testTag("photo:${photo.id}")
-            .focusable()
-            .drawBehind {
-                if (img == null) drawRect(Ink.Shadow.copy(alpha = 0.6f)) else drawImage(
-                    img, srcOffset = IntOffset.Zero, srcSize = IntSize(img.width, img.height),
-                    dstOffset = IntOffset.Zero, dstSize = IntSize(size.width.toInt(), size.height.toInt()),
-                    alpha = 0.45f + 0.55f * onA.value, filterQuality = FilterQuality.Low,
-                )
-                drawFocusRing(f.value.coerceIn(0f, 1f), 8.dp)
-            }
-    ) {
-        if (on) {
-            Box(
-                Modifier.align(Alignment.TopEnd).padding(5.dp).size(18.dp)
-                    .graphicsLayer { alpha = onA.value }
-                    .drawBehind { drawCircle(Ink.Paper) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(painterResource(R.drawable.ic_check), null, colorFilter = ColorFilter.tint(Ink.Shadow), modifier = Modifier.size(13.dp))
-            }
-        }
-    }
-}
-
-@Composable
-private fun AddYourOwn() {
-    Column(
-        Modifier
-            .size(width = 176.dp, height = ThumbH)
-            .drawBehind {
-                drawRoundRect(
-                    Ink.Paper.copy(alpha = 0.18f),
-                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(8.dp.toPx()),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()),
-                )
-            }
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-    ) {
-        Image(
-            painterResource(R.drawable.ic_add_photo_alternate), null,
-            colorFilter = ColorFilter.tint(Ink.Whisper), modifier = Modifier.size(16.dp),
-        )
-        Spacer(Modifier.height(4.dp))
-        BasicText("Add your own: homectl wall <photo>", style = Type.RowNote.copy(fontSize = Type.RowNote.fontSize * 0.92f, lineHeight = Type.RowNote.lineHeight * 0.92f))
-    }
-}
-
-@Composable
-private fun <T> Segmented(options: List<Pair<T, String>>, selected: T, tag: String, onSelect: (T) -> Unit) {
+internal fun <T> Segmented(
+    options: List<Pair<T, String>>,
+    selected: T,
+    tag: String,
+    onSelect: (T) -> Unit,
+    enabled: Boolean = true,
+    firstFocus: FocusRequester? = null,
+    requesters: List<FocusRequester>? = null,
+    onFocused: ((Int) -> Unit)? = null,
+    onDpad: ((Int, Dpad) -> Boolean)? = null,
+) {
     Row(
         Modifier
             .height(36.dp)
@@ -383,16 +331,25 @@ private fun <T> Segmented(options: List<Pair<T, String>>, selected: T, tag: Stri
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        options.forEach { (value, label) ->
+        options.forEachIndexed { idx, (value, label) ->
             var focused by remember { mutableStateOf(false) }
             val f = remember { Animatable(0f) }
             LaunchedEffect(focused) { f.animateTo(if (focused) 1f else 0f, tween(160)) }
             val isSel = value == selected
+            val req = requesters?.getOrNull(idx) ?: if (idx == 0) firstFocus else null
             Box(
                 Modifier
+                    .then(if (req != null) Modifier.focusRequester(req) else Modifier)
                     .fillMaxHeight()
-                    .onFocusChanged { focused = it.isFocused }
-                    .remoteKeys(onClick = { onSelect(value) })
+                    .focusProperties { canFocus = enabled }
+                    .onFocusChanged {
+                        focused = it.isFocused
+                        if (it.isFocused) onFocused?.invoke(idx)
+                    }
+                    .remoteKeys(
+                        onClick = { onSelect(value) },
+                        onDpad = onDpad?.let { cb -> { d -> cb(idx, d) } },
+                    )
                     .testTag("$tag:${label.lowercase().replace(' ', '_')}")
                     .focusable()
                     .drawBehind {
@@ -413,13 +370,21 @@ private fun <T> Segmented(options: List<Pair<T, String>>, selected: T, tag: Stri
 }
 
 @Composable
-private fun HiddenApp(app: App, model: FoyerModel) {
+internal fun HiddenApp(
+    app: App,
+    model: FoyerModel,
+    enabled: Boolean = true,
+    tag: String = "hidden:${app.pkg}",
+    modifier: Modifier = Modifier,
+    onFocused: (() -> Unit)? = null,
+    onDpad: ((Dpad) -> Boolean)? = null,
+) {
     var focused by remember { mutableStateOf(false) }
     val f = remember { Animatable(0f) }
     LaunchedEffect(focused) { f.animateTo(if (focused) 1f else 0f, tween(260, easing = Motion.Lift)) }
     val clipShape = RoundedCornerShape(Dims.MiniRadius)
     Box(
-        Modifier
+        modifier
             .size(Dims.MiniW, Dims.MiniH)
             .graphicsLayer {
                 val p = f.value
@@ -432,9 +397,13 @@ private fun HiddenApp(app: App, model: FoyerModel) {
                 // render-target switch costs a tile flush (52 ms frames with the drawer open).
                 compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
             }
-            .onFocusChanged { focused = it.isFocused }
-            .remoteKeys(onClick = { model.unhide(app) })
-            .testTag("hidden:${app.pkg}")
+            .focusProperties { canFocus = enabled }
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) onFocused?.invoke()
+            }
+            .remoteKeys(onClick = { model.unhide(app) }, onDpad = onDpad)
+            .testTag(tag)
             .focusable()
     ) {
         ArtFace(model.art[app.pkg], app.label, Dims.MiniRadius, focus = { f.value })
